@@ -11,25 +11,50 @@ const {
 
 const router = express.Router();
 
-/* ── Helper: read the site's canonical frontend URL ───────────── */
+/* ── Canonical frontend URL ──────────────────────────────────── */
 function frontendUrl() {
-  return (process.env.CORS_ORIGIN || '').split(',')[0].trim();
+  const raw = (process.env.CORS_ORIGIN || '').split(',')[0].trim();
+  return raw.replace(/\/+$/, ''); // strip trailing slash
 }
 
 /* ═══════════════════════════════════════════════════════════════
    POST /api/auth/google
-   Body: { credential }  ← Google ID token from GSI
-   Verifies with google-auth-library, upserts User, sets HttpOnly cookie.
-   Preserves user-edited phone & deliveryAddress on repeat logins.
+   Handles TWO flows with one endpoint:
+     1. JSON POST (AJAX fetch)      → returns { user }
+     2. Form POST (Google redirect) → verifies CSRF, redirects to frontend
+
+   Google's redirect UX mode POSTs form-encoded data with:
+     - credential      (JWT ID token)
+     - g_csrf_token    (form field, must match cookie)
    ═══════════════════════════════════════════════════════════════ */
 router.post(
   '/google',
   asyncHandler(async (req, res) => {
-    const { credential } = req.body || {};
+    const contentType = String(req.headers['content-type'] || '');
+    const isFormPost = contentType.includes('application/x-www-form-urlencoded');
+    const fe = frontendUrl();
+
+    const body = req.body || {};
+    const credential = body.credential;
+    const bodyCsrf = body.g_csrf_token;
+    const cookieCsrf = req.cookies && req.cookies.g_csrf_token;
+
+    // ── CSRF check (only for form POST / redirect mode) ────────
+    // Google sets BOTH a cookie and a form field. If both are present,
+    // they must match — otherwise it's a CSRF attempt.
+    if (isFormPost && cookieCsrf && bodyCsrf && cookieCsrf !== bodyCsrf) {
+      console.warn('[auth] CSRF token mismatch');
+      return res.redirect(303, `${fe}/profile.html?auth=csrf_failed`);
+    }
+
     if (!credential) {
+      if (isFormPost) {
+        return res.redirect(303, `${fe}/profile.html?auth=missing_credential`);
+      }
       return res.status(400).json({ error: 'Missing credential' });
     }
 
+    // ── Verify Google ID token ────────────────────────────────
     const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
     const ticket = await client.verifyIdToken({
       idToken: credential,
@@ -38,11 +63,13 @@ router.post(
     const p = ticket.getPayload();
 
     if (!p || !p.sub || !p.email) {
+      if (isFormPost) {
+        return res.redirect(303, `${fe}/profile.html?auth=invalid_token`);
+      }
       return res.status(400).json({ error: 'Invalid Google token payload' });
     }
 
-    // Upsert — auto-save googleSub, fullName, email, avatarUrl, lastLoginAt
-    // but DO NOT overwrite user-edited phone & deliveryAddress
+    // ── Upsert user (preserve phone + deliveryAddress) ────────
     const user = await User.findOneAndUpdate(
       { googleSub: p.sub },
       {
@@ -66,14 +93,22 @@ router.post(
       }
     ).lean();
 
+    // ── Set session cookie ────────────────────────────────────
     res.cookie(USER_COOKIE, signUser(user), userCookieOpts());
+
+    // ── Respond based on request type ─────────────────────────
+    if (isFormPost) {
+      // Redirect flow — user is currently on Railway URL
+      // Send them back to the frontend
+      return res.redirect(303, `${fe}/profile.html?auth=success`);
+    }
+
+    // JSON flow — return user object
     res.json({ user });
   })
 );
 
-/* ═══════════════════════════════════════════════════════════════
-   GET /api/auth/me — return current signed-in user
-   ═══════════════════════════════════════════════════════════════ */
+/* ── GET /api/auth/me ────────────────────────────────────────── */
 router.get(
   '/me',
   requireUser,
@@ -84,10 +119,7 @@ router.get(
   })
 );
 
-/* ═══════════════════════════════════════════════════════════════
-   PATCH /api/auth/profile — user edits phone + deliveryAddress
-   Body: { phone, deliveryAddress }
-   ═══════════════════════════════════════════════════════════════ */
+/* ── PATCH /api/auth/profile ─────────────────────────────────── */
 router.patch(
   '/profile',
   requireUser,
@@ -117,9 +149,7 @@ router.patch(
   })
 );
 
-/* ═══════════════════════════════════════════════════════════════
-   POST /api/auth/logout — clear session cookie
-   ═══════════════════════════════════════════════════════════════ */
+/* ── POST /api/auth/logout ───────────────────────────────────── */
 router.post('/logout', (req, res) => {
   res.clearCookie(USER_COOKIE, {
     httpOnly: true,
