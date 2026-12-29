@@ -14,7 +14,7 @@ const router = express.Router();
 /* ── Canonical frontend URL ──────────────────────────────────── */
 function frontendUrl() {
   const raw = (process.env.CORS_ORIGIN || '').split(',')[0].trim();
-  return raw.replace(/\/+$/, ''); // strip trailing slash
+  return raw.replace(/\/+$/, '');
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -22,14 +22,14 @@ function frontendUrl() {
    Handles TWO flows with one endpoint:
      1. JSON POST (AJAX fetch)      → returns { user }
      2. Form POST (Google redirect) → verifies CSRF, redirects to frontend
-
-   Google's redirect UX mode POSTs form-encoded data with:
-     - credential      (JWT ID token)
-     - g_csrf_token    (form field, must match cookie)
    ═══════════════════════════════════════════════════════════════ */
 router.post(
   '/google',
   asyncHandler(async (req, res) => {
+    console.log('[auth] ─────────────────────────────');
+    console.log('[auth] POST /api/auth/google received');
+    console.log('[auth] content-type:', req.headers['content-type']);
+
     const contentType = String(req.headers['content-type'] || '');
     const isFormPost = contentType.includes('application/x-www-form-urlencoded');
     const fe = frontendUrl();
@@ -39,15 +39,14 @@ router.post(
     const bodyCsrf = body.g_csrf_token;
     const cookieCsrf = req.cookies && req.cookies.g_csrf_token;
 
-    // ── CSRF check (only for form POST / redirect mode) ────────
-    // Google sets BOTH a cookie and a form field. If both are present,
-    // they must match — otherwise it's a CSRF attempt.
+    // ── CSRF check (form POST only) ───────────────────────────
     if (isFormPost && cookieCsrf && bodyCsrf && cookieCsrf !== bodyCsrf) {
       console.warn('[auth] CSRF token mismatch');
       return res.redirect(303, `${fe}/profile.html?auth=csrf_failed`);
     }
 
     if (!credential) {
+      console.warn('[auth] no credential in body');
       if (isFormPost) {
         return res.redirect(303, `${fe}/profile.html?auth=missing_credential`);
       }
@@ -55,55 +54,91 @@ router.post(
     }
 
     // ── Verify Google ID token ────────────────────────────────
-    const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-    const ticket = await client.verifyIdToken({
-      idToken: credential,
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
-    const p = ticket.getPayload();
+    let payload;
+    try {
+      const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+      const ticket = await client.verifyIdToken({
+        idToken: credential,
+        audience: process.env.GOOGLE_CLIENT_ID,
+      });
+      payload = ticket.getPayload();
+      console.log('[auth] ✓ token verified:', {
+        aud: payload.aud,
+        email: payload.email,
+        sub: payload.sub,
+        name: payload.name,
+      });
+    } catch (verifyErr) {
+      console.error('[auth] ✗ token verification failed:', verifyErr.message);
+      if (isFormPost) {
+        return res.redirect(303, `${fe}/profile.html?auth=invalid_token`);
+      }
+      return res.status(401).json({ error: 'Invalid token' });
+    }
 
-    if (!p || !p.sub || !p.email) {
+    if (!payload || !payload.sub || !payload.email) {
+      console.error('[auth] token payload missing required fields');
       if (isFormPost) {
         return res.redirect(303, `${fe}/profile.html?auth=invalid_token`);
       }
       return res.status(400).json({ error: 'Invalid Google token payload' });
     }
 
-    // ── Upsert user (preserve phone + deliveryAddress) ────────
-    const user = await User.findOneAndUpdate(
-      { googleSub: p.sub },
-      {
-        $set: {
-          fullName: p.name || '',
-          email: p.email || '',
-          avatarUrl: p.picture || '',
-          lastLoginAt: new Date(),
-        },
-        $setOnInsert: {
-          googleSub: p.sub,
+    // ── MANUAL FIND-OR-CREATE (no upsert — easier to debug) ───
+    // Step A: try to find by googleSub (normal case)
+    let user = await User.findOne({ googleSub: payload.sub });
+    console.log('[auth] find by googleSub:', user ? 'FOUND' : 'not found');
+
+    // Step B: if not found, try by email (link existing record)
+    if (!user) {
+      user = await User.findOne({ email: payload.email });
+      console.log('[auth] find by email:', user ? 'FOUND (will link googleSub)' : 'not found');
+    }
+
+    // Step C: update or create
+    try {
+      if (user) {
+        user.googleSub = payload.sub;
+        user.fullName = payload.name || user.fullName || '';
+        user.email = payload.email || user.email || '';
+        user.avatarUrl = payload.picture || user.avatarUrl || '';
+        user.lastLoginAt = new Date();
+        await user.save();
+        console.log('[auth] ✓ user updated:', user._id.toString());
+      } else {
+        user = await User.create({
+          googleSub: payload.sub,
+          fullName: payload.name || '',
+          email: payload.email || '',
+          avatarUrl: payload.picture || '',
           phone: '',
           deliveryAddress: '',
-        },
-      },
-      {
-        new: true,
-        upsert: true,
-        setDefaultsOnInsert: true,
-        runValidators: true,
+          lastLoginAt: new Date(),
+        });
+        console.log('[auth] ✓ user created:', user._id.toString());
       }
-    ).lean();
+    } catch (dbErr) {
+      console.error('[auth] ✗ DB operation failed:', dbErr.message);
+      console.error('[auth] DB error details:', {
+        name: dbErr.name,
+        code: dbErr.code,
+        keyPattern: dbErr.keyPattern,
+        keyValue: dbErr.keyValue,
+      });
+      // Re-throw so error handler catches it (still logs full detail)
+      throw dbErr;
+    }
 
     // ── Set session cookie ────────────────────────────────────
     res.cookie(USER_COOKIE, signUser(user), userCookieOpts());
+    console.log('[auth] ✓ session cookie set for', user.email);
 
     // ── Respond based on request type ─────────────────────────
     if (isFormPost) {
-      // Redirect flow — user is currently on Railway URL
-      // Send them back to the frontend
+      console.log('[auth] → 303 redirect to frontend');
       return res.redirect(303, `${fe}/profile.html?auth=success`);
     }
 
-    // JSON flow — return user object
     res.json({ user });
   })
 );
